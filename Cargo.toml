@@ -1,6 +1,6 @@
 [package]
 name = "opendock"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2024"
 
 [dependencies]
@@ -31,3 +31,6 @@ windows = { version = "0.101.0", features = [
 codegen-units = 1
 opt-level = 3
 debug = "line-tables-only"
+
+[build-dependencies]
+winresource = "0.1"

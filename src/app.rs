@@ -91,26 +91,36 @@ impl App {
             return;
         }
 
-        // Destroy docks whose monitor vanished.
-        let mut docks = self.dock_hwnds.lock().unwrap();
-        let mut keep = Vec::new();
-        for &h in docks.iter() {
-            let dev = unsafe {
-                crate::dock::win::win_from_isize(h)
-                    .map(|w| w.mon.device.clone())
-                    .unwrap_or_default()
-            };
-            if want.iter().any(|m| m.device.eq_ignore_ascii_case(&dev)) {
-                keep.push(h);
-            } else {
-                unsafe {
-                    let _ = windows::Win32::UI::WindowsAndMessaging::DestroyWindow(
-                        windows::Win32::Foundation::HWND(h as *mut _),
-                    );
+        // Destroy docks whose monitor vanished. Collect the stale handles and
+        // release the list lock BEFORE DestroyWindow: WM_DESTROY's handler
+        // re-locks dock_hwnds on this same thread, and std's Mutex is not
+        // reentrant — locking across DestroyWindow here deadlocks the UI
+        // thread the moment a display topology change arrives (e.g. after
+        // resume from sleep).
+        let stale: Vec<isize> = {
+            let mut docks = self.dock_hwnds.lock().unwrap();
+            let mut stale = Vec::new();
+            docks.retain(|&h| {
+                let dev = unsafe {
+                    crate::dock::win::win_from_isize(h)
+                        .map(|w| w.mon.device.clone())
+                        .unwrap_or_default()
+                };
+                let alive = want.iter().any(|m| m.device.eq_ignore_ascii_case(&dev));
+                if !alive {
+                    stale.push(h);
                 }
+                alive
+            });
+            stale
+        };
+        for h in stale {
+            unsafe {
+                let _ = windows::Win32::UI::WindowsAndMessaging::DestroyWindow(
+                    windows::Win32::Foundation::HWND(h as *mut _),
+                );
             }
         }
-        *docks = keep;
 
         // Create docks for any monitor in `want` that has no dock yet.
         for m in &want {

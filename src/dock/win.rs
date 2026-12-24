@@ -106,6 +106,8 @@ pub struct DockWin {
     pub reorder_anim_until: Instant,
     pub timer_on: bool,
     pub last_tick: Instant,
+    /// Last icon the hover sound fired for; None = empty strip/left window.
+    pub last_sound_idx: Option<usize>,
     pub text: Text,
 }
 
@@ -271,6 +273,7 @@ pub fn create(hinstance: windows::Win32::Foundation::HMODULE, app: &AppArc, mon:
             reorder_anim_until: Instant::now() - Duration::from_secs(1),
             timer_on: false,
             last_tick: Instant::now(),
+            last_sound_idx: None,
             text: Text::load(12.0 * crate::monitors::scale(mon.dpi)),
         });
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(win) as isize);
@@ -340,6 +343,7 @@ unsafe fn dock_proc_impl(
                 w.hover_since = None;
                 w.press_idx = None;
                 w.arrow_hover = 0;
+                w.last_sound_idx = None;
                 ensure_timer(w);
             }
             LRESULT(0)
@@ -693,6 +697,8 @@ fn on_mouse_move(hwnd: HWND, lparam: LPARAM) -> LRESULT {
     if let Some(w) = win_from(hwnd) {
         let x = (lparam.0 & 0xFFFF) as u16 as i16 as i32;
         let y = ((lparam.0 >> 16) & 0xFFFF) as u16 as i16 as i32;
+        let (px, py) = (w.cursor.0, w.cursor.1);
+        let was_in = w.mouse_in;
         w.cursor = (x, y);
         if !w.mouse_in {
             w.mouse_in = true;
@@ -706,16 +712,41 @@ fn on_mouse_move(hwnd: HWND, lparam: LPARAM) -> LRESULT {
                 let _ = TrackMouseEvent(&mut tme);
             }
         }
-        // Press/hover bookkeeping.
+        // Hover sound, sweep-interpolated: the queue coalesces WM_MOUSEMOVE,
+        // so a fast swipe lands on only a few points and would skip icons.
+        // Sample the segment between the previous and current position in
+        // ~12px steps; each distinct icon crossed fires the sound (MCI
+        // `play from 0` interrupts whatever is still playing).
+        if was_in {
+            let span = (x - px).abs().max(y - py).abs();
+            let steps = (span / 12).clamp(1, 24);
+            let mut seen = w.last_sound_idx;
+            for s in 1..=steps {
+                let sx = px + (x - px) * s / steps;
+                let sy = py + (y - py) * s / steps;
+                let si = crate::dock::view::hit_index(w, sx as f32, sy as f32);
+                if si != seen {
+                    seen = si;
+                    if si.is_some() {
+                        crate::sound::play();
+                    }
+                }
+            }
+            w.last_sound_idx = seen;
+        } else {
+            // First move after entering the window.
+            let si = crate::dock::view::hit_index(w, x as f32, y as f32);
+            if si.is_some() {
+                crate::sound::play();
+            }
+            w.last_sound_idx = si;
+        }
+        // Visible hover state (magnify/tooltip) from the final position.
         let idx = crate::dock::view::hit_index(w, x as f32, y as f32);
         if w.hover_idx != idx {
             w.hover_idx = idx;
             w.hover_since = idx.map(|_| Instant::now());
             w.tip_shown = false;
-            if idx.is_some() {
-                // Entering an icon (not the empty strip): hover sound.
-                crate::sound::play();
-            }
         }
         ensure_timer(w);
     }

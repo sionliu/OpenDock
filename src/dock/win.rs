@@ -106,8 +106,9 @@ pub struct DockWin {
     pub reorder_anim_until: Instant,
     pub timer_on: bool,
     pub last_tick: Instant,
-    /// Last icon the hover sound fired for; None = empty strip/left window.
-    pub last_sound_idx: Option<usize>,
+    /// Per-icon "currently magnifying" flags — hover sound fires on the
+    /// false→true transition, sampled every frame in tick().
+    pub magnified: Vec<bool>,
     pub text: Text,
 }
 
@@ -273,7 +274,7 @@ pub fn create(hinstance: windows::Win32::Foundation::HMODULE, app: &AppArc, mon:
             reorder_anim_until: Instant::now() - Duration::from_secs(1),
             timer_on: false,
             last_tick: Instant::now(),
-            last_sound_idx: None,
+            magnified: Vec::new(),
             text: Text::load(12.0 * crate::monitors::scale(mon.dpi)),
         });
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(win) as isize);
@@ -343,7 +344,9 @@ unsafe fn dock_proc_impl(
                 w.hover_since = None;
                 w.press_idx = None;
                 w.arrow_hover = 0;
-                w.last_sound_idx = None;
+                for f in w.magnified.iter_mut() {
+                    *f = false;
+                }
                 ensure_timer(w);
             }
             LRESULT(0)
@@ -697,8 +700,6 @@ fn on_mouse_move(hwnd: HWND, lparam: LPARAM) -> LRESULT {
     if let Some(w) = win_from(hwnd) {
         let x = (lparam.0 & 0xFFFF) as u16 as i16 as i32;
         let y = ((lparam.0 >> 16) & 0xFFFF) as u16 as i16 as i32;
-        let (px, py) = (w.cursor.0, w.cursor.1);
-        let was_in = w.mouse_in;
         w.cursor = (x, y);
         if !w.mouse_in {
             w.mouse_in = true;
@@ -712,36 +713,9 @@ fn on_mouse_move(hwnd: HWND, lparam: LPARAM) -> LRESULT {
                 let _ = TrackMouseEvent(&mut tme);
             }
         }
-        // Hover sound, sweep-interpolated: the queue coalesces WM_MOUSEMOVE,
-        // so a fast swipe lands on only a few points and would skip icons.
-        // Sample the segment between the previous and current position in
-        // ~12px steps; each distinct icon crossed fires the sound (MCI
-        // `play from 0` interrupts whatever is still playing).
-        if was_in {
-            let span = (x - px).abs().max(y - py).abs();
-            let steps = (span / 12).clamp(1, 24);
-            let mut seen = w.last_sound_idx;
-            for s in 1..=steps {
-                let sx = px + (x - px) * s / steps;
-                let sy = py + (y - py) * s / steps;
-                let si = crate::dock::view::hit_index(w, sx as f32, sy as f32);
-                if si != seen {
-                    seen = si;
-                    if si.is_some() {
-                        crate::sound::play();
-                    }
-                }
-            }
-            w.last_sound_idx = seen;
-        } else {
-            // First move after entering the window.
-            let si = crate::dock::view::hit_index(w, x as f32, y as f32);
-            if si.is_some() {
-                crate::sound::play();
-            }
-            w.last_sound_idx = si;
-        }
-        // Visible hover state (magnify/tooltip) from the final position.
+        // Hover sound is fired from tick(): it samples the cursor every
+        // frame and fires when an icon starts magnifying — immune to
+        // WM_MOUSEMOVE coalescing, and perfectly in sync with the visual.
         let idx = crate::dock::view::hit_index(w, x as f32, y as f32);
         if w.hover_idx != idx {
             w.hover_idx = idx;
@@ -1211,6 +1185,48 @@ unsafe fn tick_impl(win: &mut DockWin) {
     let cursor_x = if win.mouse_in { Some(win.cursor.0 as f32) } else { None };
     crate::dock::view::update_arrow_hover(win);
     crate::dock::view::update_layout(win, &settings, cursor_x);
+
+    // Hover sound: fire on the frame an icon STARTS magnifying — the exact
+    // same condition magnify_target uses (|cursor_x - center| < radius) —
+    // sampled every frame, so it is immune to WM_MOUSEMOVE coalescing and
+    // perfectly in sync with the visual. With magnification off, the
+    // hit-tested hovered icon takes over. One play per frame covers every
+    // icon that started this frame (MCI restarts from 0 = interrupt).
+    if win.magnified.len() != settings.items.len() {
+        win.magnified = vec![false; settings.items.len()];
+    }
+    if win.mouse_in {
+        let radius = win.icon_base * 2.2;
+        let cx = win.cursor.0 as f32;
+        let mag_on = settings.animation.magnify_scale > 1.0;
+        let hovered = if mag_on {
+            None
+        } else {
+            crate::dock::view::hit_index(win, cx, win.cursor.1 as f32)
+        };
+        let mut started = false;
+        for (i, c) in win.base_centers.iter().enumerate() {
+            let now_mag = if mag_on {
+                (cx - *c).abs() < radius
+            } else {
+                hovered == Some(i)
+            };
+            let prev = win.magnified.get(i).copied().unwrap_or(false);
+            if now_mag && !prev {
+                started = true;
+            }
+            if let Some(f) = win.magnified.get_mut(i) {
+                *f = now_mag;
+            }
+        }
+        if started {
+            crate::sound::play();
+        }
+    } else if win.magnified.iter().any(|&f| f) {
+        for f in win.magnified.iter_mut() {
+            *f = false;
+        }
+    }
 
     let mut need_frame = false;
 

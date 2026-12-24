@@ -16,6 +16,7 @@ mod launch;
 mod logging;
 mod monitors;
 mod settings;
+mod sound;
 mod util;
 
 use app::App;
@@ -28,6 +29,7 @@ use windows::Win32::UI::HiDpi::{
 fn main() {
     logging::init();
     logging::info(&format!("OpenDock {} starting", logging::version()));
+    sound::init();
     unsafe {
         // Single instance.
         let _mutex =

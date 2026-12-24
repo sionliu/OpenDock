@@ -712,6 +712,10 @@ fn on_mouse_move(hwnd: HWND, lparam: LPARAM) -> LRESULT {
             w.hover_idx = idx;
             w.hover_since = idx.map(|_| Instant::now());
             w.tip_shown = false;
+            if idx.is_some() {
+                // Entering an icon (not the empty strip): hover sound.
+                crate::sound::play();
+            }
         }
         ensure_timer(w);
     }

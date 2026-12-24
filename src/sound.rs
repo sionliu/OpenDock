@@ -1,67 +1,74 @@
-//! Hover sound effect: plays `bo.mp3` through MCI (winmm).
+//! Hover sound effect: plays `bo.wav` via PlaySound.
 //!
-//! The file is looked up next to the exe first, then in `%APPDATA%\OpenDock`.
-//! Missing file or MCI failure = the feature silently disables (never blocks
-//! the UI thread: `play` is asynchronous by default).
+//! The WAV is loaded into memory once at startup (exe dir first, then
+//! `%APPDATA%\OpenDock`). PlaySound runs on its own thread: SND_ASYNC never
+//! blocks the UI thread, and a new call automatically interrupts the
+//! still-playing one — the interrupt-previous semantics we want for fast
+//! sweeps. (The previous MCI/MPEGVideo pipeline did DirectShow graph seeks
+//! synchronously on the UI thread and jerked the magnification.)
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::OnceLock;
 use windows::core::PCWSTR;
-use windows::Win32::Media::Multimedia::mciSendStringW;
+use windows::Win32::Media::Audio::{PlaySoundW, SND_ASYNC, SND_FLAGS, SND_MEMORY, SND_NODEFAULT};
 
-const ALIAS: &str = "opendock_hover";
+/// The WAV image, kept alive for the process lifetime (SND_ASYNC references
+/// it until the sound finishes).
+static WAV: OnceLock<Vec<u8>> = OnceLock::new();
 
-/// 0 = not initialized, 1 = open failed (disabled), 2 = ready.
+/// 0 = not initialized, 1 = disabled (missing/invalid file), 2 = ready.
 static STATE: AtomicU8 = AtomicU8::new(0);
-
-fn mci(cmd: &str) -> bool {
-    let wide: Vec<u16> = cmd.encode_utf16().chain(std::iter::once(0)).collect();
-    let err = unsafe { mciSendStringW(PCWSTR(wide.as_ptr()), None, None) };
-    if err == 0 {
-        return true;
-    }
-    crate::logging::warn(&format!("MCI `{cmd}` failed, code={err}"));
-    false
-}
 
 fn find_file() -> Option<PathBuf> {
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
-            let p = dir.join("bo.mp3");
+            let p = dir.join("bo.wav");
             if p.exists() {
                 return Some(p);
             }
         }
     }
     let p = std::env::var("APPDATA")
-        .map(|d| PathBuf::from(d).join("OpenDock").join("bo.mp3"))
+        .map(|d| PathBuf::from(d).join("OpenDock").join("bo.wav"))
         .ok()?;
     p.exists().then_some(p)
 }
 
-/// Open the mp3 once at startup; safe to call before anything else.
+/// Load bo.wav into memory once at startup; safe to call before anything else.
 pub fn init() {
     let Some(path) = find_file() else {
         STATE.store(1, Ordering::Relaxed);
-        crate::logging::info("hover sound: bo.mp3 not found, disabled");
+        crate::logging::info("hover sound: bo.wav not found, disabled");
         return;
     };
-    if mci(&format!(
-        "open \"{}\" type MPEGVideo alias {ALIAS}",
-        path.display()
-    )) {
-        STATE.store(2, Ordering::Relaxed);
-        crate::logging::info(&format!("hover sound ready: {}", path.display()));
-    } else {
-        STATE.store(1, Ordering::Relaxed);
-        crate::logging::warn("hover sound: MCI open failed, disabled");
+    match std::fs::read(&path) {
+        Ok(data) if data.len() > 44 && &data[..4] == b"RIFF" => {
+            if WAV.set(data).is_ok() {
+                STATE.store(2, Ordering::Relaxed);
+                crate::logging::info(&format!("hover sound ready: {}", path.display()));
+                return;
+            }
+        }
+        _ => {}
     }
+    STATE.store(1, Ordering::Relaxed);
+    crate::logging::warn("hover sound: invalid bo.wav, disabled");
 }
 
-/// Fire the hover sound (restart from the beginning). Never blocks.
+/// Fire the hover sound; a new call interrupts the previous one. Never blocks.
 pub fn play() {
     if STATE.load(Ordering::Relaxed) != 2 {
         return;
     }
-    mci(&format!("play {ALIAS} from 0"));
+    if let Some(d) = WAV.get() {
+        let flags = SND_FLAGS(SND_MEMORY.0 | SND_ASYNC.0 | SND_NODEFAULT.0);
+        unsafe {
+            let _ = PlaySoundW(
+                PCWSTR(d.as_ptr() as *const u16),
+                None,
+                flags,
+            );
+        }
+    }
 }

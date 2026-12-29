@@ -106,6 +106,8 @@ pub struct DockWin {
     pub reorder_anim_until: Instant,
     pub timer_on: bool,
     pub last_tick: Instant,
+    /// Last monitor-topology re-sync (self-heal sweep).
+    pub last_mon_sync: Instant,
     pub text: Text,
 }
 
@@ -271,6 +273,7 @@ pub fn create(hinstance: windows::Win32::Foundation::HMODULE, app: &AppArc, mon:
             reorder_anim_until: Instant::now() - Duration::from_secs(1),
             timer_on: false,
             last_tick: Instant::now(),
+            last_mon_sync: Instant::now(),
             text: Text::load(12.0 * crate::monitors::scale(mon.dpi)),
         });
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(win) as isize);
@@ -1166,6 +1169,32 @@ unsafe fn tick_impl(win: &mut DockWin) {
     let dt = now.duration_since(win.last_tick).as_secs_f32().min(0.1);
     win.last_tick = now;
     let settings = win.app.settings.lock().unwrap().clone();
+
+    // Topology self-heal: WM_DISPLAYCHANGE during a wake/RDP-reconnect storm
+    // can carry a TRANSIENT layout (taskbar not yet back, mode mid-switch),
+    // and after things settle no further broadcast arrives — the dock would
+    // then position by that stale snapshot forever. Re-enumerate every 10s
+    // and re-sync the docks whenever reality differs from our cached view.
+    if win.last_mon_sync.elapsed() >= Duration::from_secs(10) {
+        win.last_mon_sync = now;
+        let fresh = crate::monitors::enumerate();
+        let drifted = {
+            let cached = win.app.mons.lock().unwrap();
+            cached.len() != fresh.len()
+                || cached.iter().zip(fresh.iter()).any(|(a, b)| {
+                    a.device != b.device
+                        || a.rc_monitor != b.rc_monitor
+                        || a.rc_work != b.rc_work
+                        || a.dpi != b.dpi
+                })
+        };
+        if drifted {
+            crate::logging::info("monitor topology drift; re-syncing docks");
+            win.app.refresh_monitors();
+            ensure_timer(win);
+            return; // dock windows may have been created/destroyed; next tick continues
+        }
+    }
 
     // Layout targets from the current cursor & scales.
     let cursor_x = if win.mouse_in { Some(win.cursor.0 as f32) } else { None };

@@ -142,6 +142,18 @@ impl App {
                 }
             }
         }
+        // Push fresh geometry into every surviving dock. A dock captures its
+        // MonitorInfo at creation; resume-from-sleep / RDP reconnects can
+        // change a monitor's work area (taskbar appearing/moving, mode
+        // change) WITHOUT changing the device name — without this re-sync
+        // the dock keeps positioning itself by days-old data.
+        let docks = self.dock_hwnds.lock().unwrap().clone();
+        for h in docks {
+            if let Some(w) = crate::dock::win::win_from_isize(h) {
+                crate::dock::win::update_monitor(w);
+                crate::dock::win::relayout(w);
+            }
+        }
         // Keep the icon worker's notify list in sync with live dock windows.
         crate::icons::set_notify_hwnds(
             self.dock_hwnds
